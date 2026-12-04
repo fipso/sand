@@ -133,18 +133,23 @@ func (r *rt) boot(ctx context.Context, sb *sand.Sandbox, img *sand.Image, mode .
 	return r.cmd(ctx, append(args, sb.Spec.Args...)...)
 }
 
+// Run starts the sandbox detached and attaches to it. An attached `ttc run`
+// keeps its branch in state "created" until it returns, so ttcd refuses to
+// fork or pause the sandbox, and a refused fork drops the attached session.
+// attach replays output from before it connected and returns the exit code.
+// Only this sandbox's branch is removed afterwards: its forks outlive it.
 func (r *rt) Run(ctx context.Context, sb *sand.Sandbox, img *sand.Image, io sand.IO) (int, error) {
-	mode := []string{"--rm"}
+	mode, attach := []string{"-d"}, []string{"attach"}
 	if io.In != nil {
-		mode = append(mode, "-i")
+		mode, attach = append(mode, "-i"), append(attach, "-i")
 	}
-	c := r.boot(ctx, sb, img, mode...)
+	defer r.Remove(context.WithoutCancel(ctx), sb)
+	if _, err := sand.Output(r.boot(ctx, sb, img, mode...)); err != nil {
+		return -1, err
+	}
+	c := r.cmd(ctx, append(attach, ref(sb))...)
 	c.Stdin, c.Stdout, c.Stderr = io.In, io.Out, io.Err
-	code, err := sand.ExitCode(c.Run())
-	if err != nil || ctx.Err() != nil {
-		r.Remove(context.WithoutCancel(ctx), sb)
-	}
-	return code, err
+	return sand.ExitCode(c.Run())
 }
 
 func (r *rt) Start(ctx context.Context, sb *sand.Sandbox, img *sand.Image) error {
