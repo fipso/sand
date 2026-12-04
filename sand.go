@@ -120,6 +120,13 @@ type Pauser interface {
 	Resume(ctx context.Context, sb *Sandbox) error
 }
 
+// BulkRemover is implemented by runtimes that remove many sandboxes faster
+// together than one at a time. Every sandbox in sbs belongs to this runtime.
+// The result has one entry per sandbox, nil when it is gone from the runtime.
+type BulkRemover interface {
+	RemoveAll(ctx context.Context, sbs []*Sandbox) []error
+}
+
 // Logger is implemented by runtimes that keep logs themselves.
 type Logger interface {
 	Logs(ctx context.Context, sb *Sandbox, w io.Writer) error

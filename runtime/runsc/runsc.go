@@ -320,6 +320,35 @@ func (r *rt) Remove(ctx context.Context, sb *sand.Sandbox) error {
 	return err
 }
 
+// RemoveAll deletes sandboxes in parallel, one runsc call each, as every
+// sandbox is its own process. Native templates go last: deleting one kills
+// the sandboxes forked from it.
+func (r *rt) RemoveAll(ctx context.Context, sbs []*sand.Sandbox) []error {
+	errs := make([]error, len(sbs))
+	var forks, templates []int
+	for i, sb := range sbs {
+		if sb.Spec.Template {
+			templates = append(templates, i)
+		} else {
+			forks = append(forks, i)
+		}
+	}
+	for _, idx := range [][]int{forks, templates} {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, runtime.NumCPU())
+		for _, i := range idx {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer func() { <-sem; wg.Done() }()
+				errs[i] = r.Remove(ctx, sbs[i])
+			}()
+		}
+		wg.Wait()
+	}
+	return errs
+}
+
 func (r *rt) Pause(ctx context.Context, sb *sand.Sandbox) error {
 	return run(r.cmd(ctx, nil, "pause", sb.ID))
 }

@@ -166,7 +166,14 @@ func (r *rt) Exec(ctx context.Context, sb *sand.Sandbox, p sand.Process, io sand
 	return sand.ExitCode(c.Run())
 }
 
-func (r *rt) List(ctx context.Context) (map[string]sand.State, error) {
+// family is one entry of `ttc ls --json`. Branch "main" is the booted
+// sandbox; every other branch is named after the sandbox forked into it.
+type family struct {
+	Name     string
+	Branches []struct{ ID, State string }
+}
+
+func (r *rt) families(ctx context.Context) ([]family, error) {
 	if err := r.daemon(ctx); err != nil {
 		return nil, err
 	}
@@ -174,15 +181,17 @@ func (r *rt) List(ctx context.Context) (map[string]sand.State, error) {
 	if err != nil {
 		return nil, err
 	}
-	var families []struct {
-		Name     string
-		Branches []struct{ ID, State string }
-	}
-	if err := json.Unmarshal(out, &families); err != nil {
+	var fams []family
+	return fams, json.Unmarshal(out, &fams)
+}
+
+func (r *rt) List(ctx context.Context) (map[string]sand.State, error) {
+	fams, err := r.families(ctx)
+	if err != nil {
 		return nil, err
 	}
 	states := map[string]sand.State{}
-	for _, f := range families {
+	for _, f := range fams {
 		for _, b := range f.Branches {
 			id := b.ID // a fork's branch is named after its sandbox ID
 			if id == "main" {
@@ -201,15 +210,101 @@ func (r *rt) List(ctx context.Context) (map[string]sand.State, error) {
 	return states, nil
 }
 
+// gone reports whether ttc failed because the target no longer exists: a
+// missing branch is "not found", a missing family "does not exist".
+func gone(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "not found") ||
+		strings.Contains(err.Error(), "does not exist"))
+}
+
 // Remove deletes the sandbox's branch, and the family once it has no branches.
 func (r *rt) Remove(ctx context.Context, sb *sand.Sandbox) error {
 	family, _, _ := strings.Cut(ref(sb), "@")
 	_, err := sand.Output(r.cmd(ctx, "rm", "-f", ref(sb)))
-	if err != nil && strings.Contains(err.Error(), "not found") {
+	if gone(err) {
 		err = nil
 	}
 	r.cmd(ctx, "rm", family).Run() // refused while other branches live
 	return err
+}
+
+// RemoveAll makes one ttc call per family: `rm -f FAMILY` when every branch
+// the family still has is being removed, which takes all of them at once, and
+// otherwise `rm -f` with the chosen branches. Every ttc call goes through the
+// one ttcd and costs more the larger the family, so removing branch by branch
+// is what makes large families slow to tear down.
+func (r *rt) RemoveAll(ctx context.Context, sbs []*sand.Sandbox) []error {
+	errs := make([]error, len(sbs))
+	fams, err := r.families(ctx)
+	if err != nil {
+		for i, sb := range sbs {
+			errs[i] = r.Remove(ctx, sb)
+		}
+		return errs
+	}
+	live := map[string]map[string]bool{} // family -> branches it still has
+	for _, f := range fams {
+		live[f.Name] = map[string]bool{}
+		for _, b := range f.Branches {
+			live[f.Name][b.ID] = true
+		}
+	}
+	byFamily := map[string][]int{}
+	var order []string
+	for i, sb := range sbs {
+		f, _, _ := strings.Cut(ref(sb), "@")
+		if byFamily[f] == nil {
+			order = append(order, f)
+		}
+		byFamily[f] = append(byFamily[f], i)
+	}
+	for _, f := range order {
+		idx := byFamily[f]
+		branches, ok := live[f]
+		if !ok {
+			continue // the family is already gone, and with it these branches
+		}
+		chosen := map[string]bool{}
+		for _, i := range idx {
+			_, b, _ := strings.Cut(ref(sbs[i]), "@")
+			chosen[b] = true
+		}
+		whole := true
+		for b := range branches {
+			if !chosen[b] {
+				whole = false
+				break
+			}
+		}
+		if whole {
+			_, err := sand.Output(r.cmd(ctx, "rm", "-f", f))
+			if gone(err) {
+				err = nil
+			}
+			for _, i := range idx {
+				errs[i] = err
+			}
+			continue
+		}
+		args := []string{"rm", "-f"}
+		for _, i := range idx {
+			if _, b, _ := strings.Cut(ref(sbs[i]), "@"); branches[b] {
+				args = append(args, ref(sbs[i]))
+			}
+		}
+		if len(args) == 2 {
+			continue
+		}
+		if _, err := sand.Output(r.cmd(ctx, args...)); err != nil {
+			// Find out which branches failed, one call each.
+			for _, i := range idx {
+				if _, err := sand.Output(r.cmd(ctx, "rm", "-f", ref(sbs[i]))); !gone(err) {
+					errs[i] = err
+				}
+			}
+		}
+	}
+	return errs
 }
 
 func (r *rt) Pause(ctx context.Context, sb *sand.Sandbox) error {
