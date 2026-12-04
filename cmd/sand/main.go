@@ -243,8 +243,8 @@ func cmdRm(ctx context.Context, s *sand.Sand, args []string) (int, error) {
 		}
 	}
 	var failed error
-	for _, ref := range refs {
-		if err := s.Remove(ctx, ref); err != nil {
+	for _, err := range s.RemoveMany(ctx, refs) {
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "sand:", err)
 			failed = fmt.Errorf("some sandboxes were not removed")
 		}

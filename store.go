@@ -235,6 +235,55 @@ func (s *Sand) Remove(ctx context.Context, ref string) error {
 	return os.RemoveAll(sb.Dir)
 }
 
+// RemoveMany removes sandboxes by reference and returns one error per
+// reference. A runtime that implements BulkRemover gets all of its sandboxes
+// in one call; the others are removed one at a time.
+func (s *Sand) RemoveMany(ctx context.Context, refs []string) []error {
+	type item struct {
+		i  int
+		sb *Sandbox
+	}
+	errs := make([]error, len(refs))
+	groups := map[string][]item{}
+	rts := map[string]Runtime{}
+	seen := map[string]bool{}
+	for i, ref := range refs {
+		sb, rt, err := s.lookup(ref)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		if seen[sb.ID] {
+			continue
+		}
+		seen[sb.ID] = true
+		groups[sb.Runtime] = append(groups[sb.Runtime], item{i, sb})
+		rts[sb.Runtime] = rt
+	}
+	for name, items := range groups {
+		rt := rts[name]
+		if br, ok := rt.(BulkRemover); ok {
+			sbs := make([]*Sandbox, len(items))
+			for j, it := range items {
+				sbs[j] = it.sb
+			}
+			for j, err := range br.RemoveAll(ctx, sbs) {
+				errs[items[j].i] = err
+			}
+		} else {
+			for _, it := range items {
+				errs[it.i] = rt.Remove(ctx, it.sb)
+			}
+		}
+		for _, it := range items {
+			if errs[it.i] == nil {
+				errs[it.i] = os.RemoveAll(it.sb.Dir)
+			}
+		}
+	}
+	return errs
+}
+
 // Get finds a sandbox by ID, unique ID prefix or name.
 func (s *Sand) Get(ref string) (*Sandbox, error) {
 	if sb, err := s.load(ref); err == nil {
